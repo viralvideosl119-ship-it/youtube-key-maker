@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src https://cloudresourcemanager.googleapis.com https://serviceusage.googleapis.com https://apikeys.googleapis.com https://www.googleapis.com; base-uri 'none'; form-action 'none'">
+<title>YouTube Key Maker</title>
+<style>
+  :root { color-scheme: light dark; --line: #8886; --accent: #0b57d0; --on-accent: #fff; }
+  @media (prefers-color-scheme: dark) { :root { --accent: #a8c7fa; --on-accent: #062e6f; } }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 600px; margin: 0 auto; padding: 48px 20px; }
+  h1 { font-size: 28px; line-height: 1.2; margin: 0 0 12px; }
+  h2 { font-size: 18px; margin: 32px 0 8px; }
+  button { font: inherit; padding: 9px 16px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: inherit; cursor: pointer; }
+  button.main { background: var(--accent); color: var(--on-accent); border-color: transparent; font-weight: 600; }
+  button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  #key { display: block; padding: 12px; border: 1px solid var(--line); border-radius: 8px; font: 15px/1.4 ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
+  #log { margin: 24px 0 0; padding: 0; list-style: none; }
+  #log li { padding: 8px 0; border-top: 1px solid var(--line); white-space: pre-line; overflow-wrap: anywhere; }
+  #log .problem { font-weight: 600; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<h1>YouTube Key Maker</h1>
+<p>This creates a project called project101 in your own Google Cloud account, turns on YouTube Data API v3 and makes an API key for it. The key is saved only in this browser.</p>
+
+<div class="row">
+  <button id="start" class="main">Create my key</button>
+  <button id="cancel" hidden>Cancel</button>
+</div>
+
+<section id="result" hidden>
+  <h2>Your API key</h2>
+  <output id="key"></output>
+  <div class="row">
+    <button id="copy" class="main">Copy</button>
+    <button id="show">Show</button>
+    <button id="test">Test key</button>
+    <button id="forget">Remove from this browser</button>
+  </div>
+  <p><a id="console" target="_blank" rel="noopener">Open in Google Cloud</a></p>
+</section>
+
+<ul id="log" aria-live="polite"></ul>
+
+<script>
+"use strict";
+// ---- SETUP: paste your OAuth client ID here. It is public, not a secret. ----
+const CLIENT_ID = "PASTE-YOUR-CLIENT-ID-HERE";
+
+const PROJECT_NAME = "project101", KEY_NAME = "API101";
+const YOUTUBE = "youtube.googleapis.com", KEYS = "apikeys.googleapis.com";
+const SCOPE = "https://www.googleapis.com/auth/cloud-platform";
+const PROJECTS_URL = "https://cloudresourcemanager.googleapis.com/v3/";
+const SERVICES_URL = "https://serviceusage.googleapis.com/v1/";
+const KEYS_URL = "https://apikeys.googleapis.com/v2/";
+const COUNTDOWN = 5;
+
+const $ = id => document.getElementById(id);
+const wait = ms => new Promise(done => setTimeout(done, ms));
+let token = null;   // Google access: kept in memory only, gone when the page closes
+let visible = false, timer = null;
+
+const saved = () => JSON.parse(localStorage.getItem("ytkey") || "{}");
+const save = more => localStorage.setItem("ytkey", JSON.stringify({ ...saved(), ...more }));
+
+function log(text, problem = false, url = null) {
+  const item = document.createElement("li");
+  item.textContent = text;
+  if (problem) item.className = "problem";
+  if (url) {
+    const link = document.createElement("a");
+    Object.assign(link, { href: url, target: "_blank", rel: "noopener", textContent: "Open Google Cloud" });
+    item.append("\n", link);
+  }
+  $("log").append(item);
+}
+
+function render() {
+  const { key, project } = saved();
+  $("result").hidden = !key;
+  $("start").hidden = Boolean(key);
+  if (!key) return;
+  $("key").textContent = visible ? key : "•".repeat(24) + key.slice(-4);
+  $("show").textContent = visible ? "Hide" : "Show";
+  $("console").href = "https://console.cloud.google.com/apis/credentials?project=" + encodeURIComponent(project);
+}
+
+// ---- sign-in: goes to Google's page and comes back here with temporary access
+
+function signIn() {
+  stopCountdown();
+  const state = crypto.randomUUID();
+  sessionStorage.setItem("state", state);
+  location.assign("https://accounts.google.com/o/oauth2/v2/auth?" + new URLSearchParams({
+    client_id: CLIENT_ID, redirect_uri: location.origin + location.pathname,
+    response_type: "token", scope: SCOPE, state, prompt: "select_account",
+  }));
+}
+
+function readSignIn() {
+  const answer = new URLSearchParams(location.hash.slice(1));
+  if (!answer.has("access_token") && !answer.has("error")) return "none";
+  history.replaceState(null, "", location.pathname);   // take the access token out of the address bar
+  const expected = sessionStorage.getItem("state");
+  sessionStorage.removeItem("state");
+  if (!expected || answer.get("state") !== expected) {
+    log("The sign-in could not be checked. Please start again.", true);
+    return "failed";
+  }
+  if (answer.has("error")) {
+    log(answer.get("error") === "access_denied"
+      ? "You did not allow access, so nothing was created."
+      : "Google sign-in failed: " + answer.get("error"), true);
+    return "failed";
+  }
+  token = answer.get("access_token");
+  return "ok";
+}
+
+// ---- Google Cloud calls
+
+async function call(url, body) {
+  const response = await fetch(url, {
+    method: body ? "POST" : "GET",
+    headers: { Authorization: "Bearer " + token, ...(body && { "Content-Type": "application/json" }) },
+    body: body && JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error?.message || "Google answered with error " + response.status);
+  return data;
+}
+
+async function finish(base, operation) {
+  for (let i = 0; !operation.done; i++) {
+    if (i === 60) throw new Error("Google is taking too long. Please try again.");
+    await wait(2000);
+    operation = await call(base + operation.name);
+  }
+  if (operation.error) throw new Error(operation.error.message);
+  return operation.response;
+}
+
+async function getProject() {
+  const old = saved().project;
+  if (old) {
+    const found = await call(PROJECTS_URL + "projects/" + old).catch(() => null);
+    if (found?.state === "ACTIVE") {
+      log("Using the project made earlier (" + old + ").");
+      return found;
+    }
+  }
+  // IDs are unique across all of Google, so the ID gets a random ending.
+  const projectId = PROJECT_NAME + "-" + crypto.randomUUID().slice(0, 8);
+  save({ project: projectId });
+  log("Creating project " + PROJECT_NAME + "...");
+  return finish(PROJECTS_URL, await call(PROJECTS_URL + "projects", { projectId, displayName: PROJECT_NAME }));
+}
+
+async function findKey(parent) {
+  const { keys = [] } = await call(KEYS_URL + parent + "/keys?pageSize=300");
+  return keys.find(({ displayName, restrictions = {} }) =>
+    displayName === KEY_NAME && Object.keys(restrictions).join() === "apiTargets" &&
+    restrictions.apiTargets.map(target => target.service).join() === YOUTUBE);
+}
+
+// A newly enabled API can refuse calls for a minute, so try again.
+async function whenReady(action) {
+  for (let attempt = 1; ; attempt++) {
+    try { return await action(); } catch (error) {
+      if (attempt === 7 || !/has not been used|disabled/i.test(error.message)) throw error;
+      if (attempt === 1) log("Waiting for Google to finish turning the API on...");
+      await wait(10000);
+    }
+  }
+}
+
+async function createKey() {
+  $("start").disabled = true;
+  try {
+    const project = await getProject();
+    log("Enabling YouTube Data API v3...");
+    await finish(SERVICES_URL, await call(SERVICES_URL + project.name + "/services:batchEnable",
+      { serviceIds: [YOUTUBE, KEYS] }));
+
+    const parent = project.name + "/locations/global";
+    let key = await whenReady(() => findKey(parent));
+    if (!key) {
+      log("Creating key " + KEY_NAME + "...");
+      key = await whenReady(async () => finish(KEYS_URL, await call(KEYS_URL + parent + "/keys",
+        { displayName: KEY_NAME, restrictions: { apiTargets: [{ service: YOUTUBE }] } })));
+    }
+    const { keyString } = await call(KEYS_URL + key.name + "/keyString");
+    if (!keyString) throw new Error("Google did not return the key. Please try again.");
+    save({ key: keyString });
+    log("Done. Your key is ready.");
+  } catch (error) {
+    if (/terms of service/i.test(error.message)) {
+      log("This Google account has not accepted the Google Cloud terms yet. Accept them there, then come back and click Create my key.",
+        true, "https://console.cloud.google.com/");
+    } else {
+      log("Problem: " + error.message, true);
+    }
+  } finally {
+    token = null;
+    $("start").disabled = false;
+    render();
+  }
+}
+
+// ---- buttons and automatic start
+
+function stopCountdown() {
+  clearInterval(timer);
+  $("cancel").hidden = true;
+  $("start").textContent = "Create my key";
+}
+
+function countdown() {
+  let left = COUNTDOWN;
+  const tick = () => {
+    if (left === 0) return signIn();
+    $("start").textContent = "Continue to Google (" + left-- + ")";
+  };
+  $("cancel").hidden = false;
+  tick();
+  timer = setInterval(tick, 1000);
+}
+
+$("start").onclick = signIn;
+$("cancel").onclick = stopCountdown;
+$("show").onclick = () => { visible = !visible; render(); };
+$("copy").onclick = () => navigator.clipboard.writeText(saved().key)
+  .then(() => log("Key copied."), () => { visible = true; render(); log("Copying was blocked. Select the key and copy it."); });
+$("test").onclick = async () => {
+  try {
+    const response = await fetch("https://www.googleapis.com/youtube/v3/i18nLanguages?part=snippet",
+      { headers: { "X-Goog-Api-Key": saved().key } });
+    const data = await response.json();
+    log(response.ok ? "The key works." : "Not working: " + data.error.message + "\nA new key can need a few minutes before it works.", !response.ok);
+  } catch { log("Could not reach YouTube.", true); }
+};
+$("forget").onclick = () => {
+  if (!confirm("Remove the key from this browser? It stays in your Google Cloud account.")) return;
+  const { project } = saved();
+  localStorage.setItem("ytkey", JSON.stringify({ project }));
+  visible = false;
+  render();
+  log("Removed from this browser.");
+};
+
+render();
+if (CLIENT_ID.startsWith("PASTE")) {
+  $("start").disabled = true;
+  log("This page is not set up yet: its owner must add an OAuth client ID.", true);
+} else {
+  const signedIn = readSignIn();
+  if (signedIn === "ok") createKey();
+  else if (signedIn === "none" && !saved().key) countdown();
+}
+</script>
+</body>
+</html>
