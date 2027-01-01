@@ -235,8 +235,26 @@ function countdown() {
 $("start").onclick = signIn;
 $("cancel").onclick = stopCountdown;
 $("show").onclick = () => { visible = !visible; render(); };
-$("copy").onclick = () => navigator.clipboard.writeText(saved().key)
-  .then(() => log("Key copied."), () => { visible = true; render(); log("Copying was blocked. Select the key and copy it."); });
+// Some browsers block the modern clipboard, so try the older copy command first.
+function copyOldWay(text) {
+  const box = document.createElement("textarea");
+  box.value = text;
+  box.style.position = "fixed";
+  document.body.append(box);
+  box.select();
+  const copied = document.execCommand("copy");
+  box.remove();
+  return copied;
+}
+$("copy").onclick = async () => {
+  const { key } = saved();
+  const copied = copyOldWay(key) || await navigator.clipboard.writeText(key).then(() => true, () => false);
+  if (copied) return log("Key copied.");
+  visible = true;
+  render();
+  getSelection().selectAllChildren($("key"));
+  log("Copying was blocked. The key is selected: press Ctrl+C to copy it.");
+};
 $("test").onclick = async () => {
   try {
     const response = await fetch("https://www.googleapis.com/youtube/v3/i18nLanguages?part=snippet",
